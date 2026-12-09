@@ -1,0 +1,6 @@
+{
+  "name": "JMeter Workbench",
+  "description": "Performance-testing workbench for HTTP load, stress, soak, and spike tests with deterministic SLO analysis, JMX/JTL export, and optional AI insights.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
