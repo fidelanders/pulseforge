@@ -5,6 +5,7 @@ import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { getSettings, updateSettings } from './db.ts';
+import { verifySha512Download } from './checksum.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -169,6 +170,7 @@ export async function installJMeterRuntime(): Promise<EngineStatus> {
       if (process.platform === 'win32') {
         const zipPath = path.join(TOOLS_DIR, 'jmeter-5.6.3.zip');
         await pipeline(Readable.fromWeb(res.body as never), fs.createWriteStream(zipPath));
+        await verifySha512Download(zipPath, url);
         const extractTmp = path.join(TOOLS_DIR, 'jmeter-tmp');
         fs.rmSync(extractTmp, { recursive: true, force: true });
         await execFileAsync('powershell', [
@@ -186,6 +188,7 @@ export async function installJMeterRuntime(): Promise<EngineStatus> {
       } else {
         const tgzPath = path.join(TOOLS_DIR, 'jmeter-5.6.3.tgz');
         await pipeline(Readable.fromWeb(res.body as never), fs.createWriteStream(tgzPath));
+        await verifySha512Download(tgzPath, url);
         await execFileAsync('tar', [
           '-xzf',
           tgzPath,

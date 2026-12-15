@@ -162,9 +162,12 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+
 export async function generateAiNarrative(
   run: RunRecord,
   report: ReportModel,
+  primaryModel: string,
 ): Promise<AiNarrative> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
@@ -212,10 +215,11 @@ export async function generateAiNarrative(
   };
 
   // Primary model with retries + fallback to standard flash-lite tier on transient 503 demand spikes
+  // The primary model comes from Settings (aiModel); the fallback tier is fixed.
   const attempts: Array<{ model: string; useLowThinking: boolean; backoffMs: number }> = [
-    { model: 'gemini-4-hydrogen', useLowThinking: true, backoffMs: 0 },
-    { model: 'gemini-4-hydrogen', useLowThinking: true, backoffMs: 800 },
-    { model: 'gemini-3.1-flash-lite', useLowThinking: false, backoffMs: 1200 },
+    { model: primaryModel, useLowThinking: true, backoffMs: 0 },
+    { model: primaryModel, useLowThinking: true, backoffMs: 800 },
+    { model: FALLBACK_MODEL, useLowThinking: false, backoffMs: 1200 },
   ];
 
   let lastParsedErr: { statusCode: number; message: string; transient: boolean } | null = null;

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   AssertionRule,
+  ReportModel,
   EndpointStep,
   JtlRawRow,
   RunRecord,
@@ -21,6 +22,8 @@ import {
   saveSample,
 } from './db.ts';
 import { buildCliCommand, generateJmxPlan } from './generator.ts';
+import { buildEngineArgs, getTotalDurationSeconds } from '../shared/engineArgs.ts';
+import { JvmCpuSampler } from './processStats.ts';
 import { getEngineStatus, type EngineStatus } from './jmeterManager.ts';
 
 export type RunEvent =
@@ -37,6 +40,25 @@ interface ActiveExecution {
 }
 
 const activeExecutions = new Map<string, ActiveExecution>();
+
+// Results from the built-in Node engine are labelled and cannot pass (review section 4.2).
+function applyLowFidelityLabel(report: ReportModel, runId: string): void {
+  report.findings.unshift({
+    id: `${runId}-low-fidelity-engine`,
+    runId,
+    ruleName: 'low_fidelity_engine',
+    category: 'universal',
+    severity: 'warn',
+    title: 'Built-in Node engine used: results are low fidelity',
+    explanation:
+      'Apache JMeter is not installed, so this run used the built-in Node engine. That engine shares a process with this server, so latency can include generator overhead. Install JMeter 5.6.3 for comparable results.',
+    evidence: { engine: 'node-http' },
+  });
+  if (report.verdict === 'Pass') {
+    report.verdict = 'Warn';
+    report.verdictSummary = `Low-fidelity engine: a run with the built-in Node engine cannot pass. ${report.verdictSummary}`;
+  }
+}
 
 const JTL_HEADER =
   'timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success,failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,IdleTime,Connect\n';
@@ -127,14 +149,6 @@ function getActiveUsersAtSecond(scenario: ScenarioConfig, sec: number): number {
   const ramp = Math.max(0, scenario.rampUpSeconds);
   if (ramp === 0 || sec >= ramp) return scenario.users;
   return Math.max(1, Math.ceil(((sec + 1) / ramp) * scenario.users));
-}
-
-function getTotalDurationSeconds(scenario: ScenarioConfig): number {
-  if (scenario.type === 'spike') {
-    const sp = scenario.spikeConfig;
-    return Math.max(3, sp.spikeDelaySeconds + sp.spikeHoldSeconds + sp.recoverySeconds);
-  }
-  return Math.max(2, scenario.durationSeconds);
 }
 
 function evaluateAssertions(
@@ -240,6 +254,10 @@ export async function startRun(scenarioInput: ScenarioConfig): Promise<RunRecord
         : null,
   };
 
+  if (!engineStatus.ready && process.env.NODE_ENV === 'production' && process.env.PULSEFORGE_ALLOW_NODE_ENGINE !== '1') {
+    throw new Error('Apache JMeter 5.6.3 and Java 17 are required for production runs. Install them from Engine & Settings.');
+  }
+
   const runId = `run-${crypto.randomUUID().slice(0, 12)}`;
   const runDir = path.join(getRunsDirectory(), runId);
   fs.mkdirSync(runDir, { recursive: true });
@@ -333,27 +351,8 @@ async function executeJMeterSubprocess(
     '-Djava.awt.headless=true',
     '-jar',
     engine.jmeterJarPath!,
-    '-n',
-    '-t',
-    run.jmxPath,
-    '-l',
-    run.jtlPath,
-    '-j',
-    logPath,
-    '-Jjmeter.save.saveservice.output_format=csv',
-    '-Jjmeter.save.saveservice.print_field_names=true',
-    '-Jjmeter.save.saveservice.autoflush=true',
-    '-Jjmeter.save.saveservice.assertion_results_failure_message=true',
-    '-Jjmeter.save.saveservice.url=true',
-    '-Jjmeter.save.saveservice.latency=true',
-    '-Jjmeter.save.saveservice.connect_time=true',
-    `-Jusers=${scenario.users}`,
-    `-Jduration=${getTotalDurationSeconds(scenario)}`,
+    ...buildEngineArgs(scenario, { jmxPath: run.jmxPath, jtlPath: run.jtlPath, logPath }),
   ];
-
-  if (scenario.targetRps && scenario.targetRps > 0) {
-    args.push(`-Jtarget_rps=${scenario.targetRps}`);
-  }
 
   const child = spawn(engine.javaPath!, args, {
     cwd: engine.jmeterHomePath,
@@ -381,6 +380,15 @@ async function executeJMeterSubprocess(
   let prevCpuTime = Date.now();
   const cpuCores = Math.max(1, os.cpus().length);
 
+  // The generator is the JVM child, so its CPU and RSS come from its PID (review section 4.1).
+  let jvmLatest = { cpuPct: -1, rssMb: 0 };
+  const jvmSampler = new JvmCpuSampler(child.pid ?? 0, cpuCores);
+  const jvmTimer = setInterval(() => {
+    void jvmSampler.sample().then((reading) => {
+      jvmLatest = reading;
+    });
+  }, 1000);
+
   const flushSecond = (secOffset: number) => {
     const rows = bucketsBySecond.get(secOffset) ?? [];
     const count = rows.length;
@@ -403,7 +411,6 @@ async function executeJMeterSubprocess(
     prevCpuUsage = process.cpuUsage();
     prevCpuTime = nowTime;
 
-    const heapMb = Number((process.memoryUsage().heapUsed / (1024 * 1024)).toFixed(1));
     const tsBase = firstRowTimeMs ?? Date.now();
 
     const sample: TimeSeriesSample = {
@@ -421,8 +428,8 @@ async function executeJMeterSubprocess(
       p99Ms: percentile(sorted, 99),
       maxMs: sorted[sorted.length - 1] ?? 0,
       bytesPerSec: totalBytes,
-      generatorCpuPct: procCpuPct,
-      generatorHeapMb: heapMb,
+      generatorCpuPct: jvmLatest.cpuPct,
+      generatorHeapMb: jvmLatest.rssMb,
     };
 
     samples.push(sample);
@@ -510,6 +517,7 @@ async function executeJMeterSubprocess(
   });
 
   clearInterval(tailTimer);
+  clearInterval(jvmTimer);
   ingestNewJtlBytes(true);
 
   const wasCancelled = exec.controller.signal.aborted;
@@ -950,6 +958,7 @@ async function executeNodeFallbackLoop(
       rows: allRows,
       samples,
     });
+    applyLowFidelityLabel(report, run.id);
     saveReport(report);
     logMsg(`Verdict=${report.verdict}: ${report.verdictSummary}`);
     for (const errItem of report.errorBreakdown.slice(0, 10)) {

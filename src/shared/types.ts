@@ -182,6 +182,8 @@ export interface BaselineComparison {
   errorRateDeltaPct: number;
   rpsDeltaPct: number;
   regressed: boolean;
+  // Set when the runs cannot be compared (different engine, target, profile, or users).
+  blockedReason?: string | null;
 }
 
 export interface ReportModel {
@@ -214,6 +216,7 @@ export interface WorkbenchSettings {
   jmeterHomePath: string;
   aiEnabled: boolean;
   aiModel: string;
+  allowedTargetHosts: string[];
 }
 
 export interface JtlRawRow {

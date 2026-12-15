@@ -1,5 +1,6 @@
 import type { EndpointStep, ScenarioConfig } from '../shared/types.ts';
 import { getEnabledEndpoints } from '../shared/scenarioHelpers.ts';
+import { buildEngineArgs, formatCommand } from '../shared/engineArgs.ts';
 
 function escapeXml(value: string): string {
   return value
@@ -38,14 +39,12 @@ export function buildCliCommand(
   scenario: ScenarioConfig,
   jmxRelativePath = 'plan.jmx',
   jtlRelativePath = 'results.jtl',
+  logRelativePath = 'jmeter.log',
 ): string {
-  const parts = ['jmeter', '-n', `-t "${jmxRelativePath}"`, `-l "${jtlRelativePath}"`];
-  if (scenario.targetRps && scenario.targetRps > 0) {
-    parts.push(`-Jtarget_rps=${scenario.targetRps}`);
-  }
-  parts.push(`-Jusers=${scenario.users}`);
-  parts.push(`-Jduration=${scenario.durationSeconds}`);
-  return parts.join(' ');
+  return formatCommand(
+    'jmeter',
+    buildEngineArgs(scenario, { jmxPath: jmxRelativePath, jtlPath: jtlRelativePath, logPath: logRelativePath }),
+  );
 }
 
 function buildSamplerBlockForEndpoint(

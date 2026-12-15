@@ -133,20 +133,36 @@ export function analyzeRun(params: {
   const sloLabel = scenario.slos.useDefaults ? 'default threshold' : 'configured SLO';
 
   // 1. Universal Check: Client / Load Generator Health
-  const highCpuSamples = samples.filter((s) => s.generatorCpuPct > 85);
-  const peakCpu = samples.reduce((m, s) => Math.max(m, s.generatorCpuPct), 0);
+  // -1 means the platform could not measure the generator process (see processStats.ts).
+  const measuredCpu = samples.filter((s) => s.generatorCpuPct >= 0);
+  const generatorUnmeasured = samples.length > 0 && measuredCpu.length === 0;
+  const highCpuSamples = measuredCpu.filter((s) => s.generatorCpuPct > 85);
+  const peakCpu = measuredCpu.reduce((m, s) => Math.max(m, s.generatorCpuPct), 0);
   const avgCpu =
-    samples.length > 0
-      ? Number((samples.reduce((sum, s) => sum + s.generatorCpuPct, 0) / samples.length).toFixed(1))
+    measuredCpu.length > 0
+      ? Number((measuredCpu.reduce((sum, s) => sum + s.generatorCpuPct, 0) / measuredCpu.length).toFixed(1))
       : 0;
-  const generatorSaturated = highCpuSamples.length >= Math.max(2, Math.floor(samples.length * 0.25));
+  const generatorSaturated = highCpuSamples.length >= Math.max(2, Math.floor(measuredCpu.length * 0.25));
+  if (generatorUnmeasured) {
+    findings.push({
+      id: `${runId}-generator-unmeasured`,
+      runId,
+      ruleName: 'generator_not_measured',
+      category: 'client_health',
+      severity: 'warn',
+      title: 'Load generator CPU was not measured on this platform',
+      explanation:
+        'PulseForge could not read CPU and memory for the JMeter process here, so it cannot confirm that the load generator was not the bottleneck. Treat latency results with caution.',
+      evidence: { measuredSamples: 0, totalSamples: samples.length },
+    });
+  }
 
   findings.push({
     id: `${runId}-client-health`,
     runId,
     ruleName: 'client_generator_health',
     category: 'client_health',
-    severity: generatorSaturated ? 'warn' : 'pass',
+    severity: generatorUnmeasured ? 'info' : generatorSaturated ? 'warn' : 'pass',
     title: generatorSaturated
       ? 'Load generator showed CPU saturation during run'
       : 'Load generator remained healthy',

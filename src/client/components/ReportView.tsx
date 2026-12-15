@@ -202,8 +202,16 @@ export function ReportView({
         </div>
       </section>
 
+      {/* Baseline not comparable: explain why, and hide the deltas */}
+      {report.baselineComparison?.blockedReason && (
+        <section className="bg-amber-50 border border-amber-200 rounded-xl px-5 py-3 text-xs text-amber-900">
+          <span className="font-semibold">Baseline not comparable vs. {report.baselineComparison.baselineName}:</span>{' '}
+          {report.baselineComparison.blockedReason}. Deltas are hidden.
+        </section>
+      )}
+
       {/* Optional Baseline Regression Comparison */}
-      {report.baselineComparison && (
+      {report.baselineComparison && !report.baselineComparison.blockedReason && (
         <section className="bg-white border border-slate-200 rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-4">
           <div className="text-xs text-slate-700">
             <span className="font-semibold">Baseline Comparison vs. {report.baselineComparison.baselineName}:</span>{' '}

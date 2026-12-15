@@ -3,7 +3,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
-import type { ScenarioConfig } from './src/shared/types.ts';
+import type { ScenarioConfig, WorkbenchSettings } from './src/shared/types.ts';
 import { getEnabledEndpoints } from './src/shared/scenarioHelpers.ts';
 import { AiServiceError, buildRedactedAiPayload, generateAiNarrative } from './src/server/ai.ts';
 import {
@@ -24,75 +24,154 @@ import { generateJunitXml, generateStaticHtmlReport } from './src/server/exporte
 import { buildCliCommand, generateJmxPlan } from './src/server/generator.ts';
 import { parseImportPayload } from './src/server/importers.ts';
 import { getEngineStatus, installJMeterRuntime } from './src/server/jmeterManager.ts';
+import { assertSafeJmx, extractJmxHttpHosts } from './src/server/security/jmxGuard.ts';
+import { checkTargetUrl } from './src/server/security/targetPolicy.ts';
+import { sanitizeSettingsPatch } from './src/server/security/settingsPolicy.ts';
+import {
+  COOKIE_NAME,
+  isAllowedHostHeader,
+  isLoopbackBind,
+  isUsableToken,
+  readCookie,
+  tokensMatch,
+} from './src/server/security/httpAccess.ts';
 import { cancelRun, isRunActive, startRun, subscribeToRun } from './src/server/runner.ts';
 import { instantiateSampleScenario, listSampleDefinitions } from './src/server/samples.ts';
 
 const PORT = 3000;
+// Loopback by default. Any other bind requires PULSEFORGE_TOKEN (review section 3.1).
+const HOST = process.env.PULSEFORGE_HOST?.trim() || '127.0.0.1';
+const ACCESS_TOKEN = process.env.PULSEFORGE_TOKEN?.trim() || '';
+
+if (ACCESS_TOKEN && !isUsableToken(ACCESS_TOKEN)) {
+  console.error('PULSEFORGE_TOKEN must be at least 24 characters of letters, digits, - or _.');
+  process.exit(1);
+}
+if (!isLoopbackBind(HOST) && !ACCESS_TOKEN) {
+  console.error(
+    `Refusing to listen on ${HOST} without access control. Set PULSEFORGE_TOKEN, or keep PULSEFORGE_HOST at 127.0.0.1.`,
+  );
+  process.exit(1);
+}
+
+// Returns a message when a JMX payload must not be stored or run.
+function jmxProblem(xml: string | undefined): string | null {
+  if (!xml || !xml.trim()) return null;
+  try {
+    assertSafeJmx(xml);
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : 'JMX was rejected.';
+  }
+}
+
+// Checks every host a JMX plan will contact, not only the endpoints listed in the UI.
+async function jmxTargetProblem(xml: string | undefined, allowedHosts: string[]): Promise<string | null> {
+  if (!xml || !xml.trim()) return null;
+  const { hosts, problems } = extractJmxHttpHosts(xml);
+  if (problems.length > 0) return problems[0];
+  for (const host of hosts) {
+    const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+    const check = await checkTargetUrl(`https://${bracketed}/`, allowedHosts);
+    if (!check.ok) return check.reason;
+  }
+  return null;
+}
 
 async function bootstrap() {
   const app = express();
+  // --- Access control (review section 3.1) ---
+  app.use((req, res, next) => {
+    if (isLoopbackBind(HOST) && !isAllowedHostHeader(req.headers.host, PORT)) {
+      return res.status(403).send('Host header not allowed.');
+    }
+    if (!ACCESS_TOKEN) return next();
+
+    if (req.method === 'GET' && !req.path.startsWith('/api/')) {
+      const fromQuery = typeof req.query.token === 'string' ? req.query.token : '';
+      if (fromQuery && tokensMatch(fromQuery, ACCESS_TOKEN)) {
+        res.setHeader('Set-Cookie', `${COOKIE_NAME}=${ACCESS_TOKEN}; HttpOnly; SameSite=Strict; Path=/`);
+        const url = new URL(req.originalUrl, 'http://localhost');
+        url.searchParams.delete('token');
+        return res.redirect(303, `${url.pathname}${url.search}`);
+      }
+    }
+
+    const bearer = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
+    const presented = bearer || readCookie(req.headers.cookie, COOKIE_NAME) || '';
+    if (tokensMatch(presented, ACCESS_TOKEN)) return next();
+
+    if (req.path.startsWith('/api/')) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    return res.status(401).send('Authentication required. Open this server once with ?token=<PULSEFORGE_TOKEN>.');
+  });
+
   app.use(express.json({ limit: '5mb' }));
 
-  // --- Built-in Local Benchmark Targets for Instant Testing ---
-  app.post('/api/bench/checkout', async (req, res) => {
-    const jitter = 22 + Math.floor(Math.random() * 48);
-    await new Promise((r) => setTimeout(r, jitter));
-    res.json({
-      status: 'authorized',
-      transactionId: `tx-${Date.now().toString(36)}`,
-      latencySimulatedMs: jitter,
-    });
-  });
-
-  let catalogInFlight = 0;
-  app.get('/api/bench/catalog', async (_req, res) => {
-    catalogInFlight += 1;
-    try {
-      const activeUsers = catalogInFlight;
-      // Real concurrency-based queueing knee above 12 simultaneous requests & pool errors above 22
-      const queuePenalty = activeUsers > 12 ? Math.pow(activeUsers - 10, 1.9) * 5 : 0;
-      const baseDelay = 25 + Math.floor(Math.random() * 35) + queuePenalty;
-      await new Promise((r) => setTimeout(r, Math.min(2800, baseDelay)));
-
-      if (activeUsers > 22 && Math.random() < 0.25) {
-        return res.status(503).json({
-          error: 'upstream_pool_exhausted',
-          activeUsers,
-        });
-      }
+  // --- Built-in Local Benchmark Targets for Instant Testing (development only; review section 4.5) ---
+  if (process.env.NODE_ENV !== 'production') {
+    app.post('/api/bench/checkout', async (req, res) => {
+      const jitter = 22 + Math.floor(Math.random() * 48);
+      await new Promise((r) => setTimeout(r, jitter));
       res.json({
-        items: 24,
-        activeUsers,
-        queryMs: Math.round(baseDelay),
+        status: 'authorized',
+        transactionId: `tx-${Date.now().toString(36)}`,
+        latencySimulatedMs: jitter,
       });
-    } finally {
-      catalogInFlight = Math.max(0, catalogInFlight - 1);
-    }
-  });
+    });
 
-  let flashInFlight = 0;
-  app.get('/api/bench/flash', async (_req, res) => {
-    flashInFlight += 1;
-    try {
-      const burst = flashInFlight > 10;
-      const delay = burst
-        ? 180 + Math.floor(Math.random() * 260)
-        : 20 + Math.floor(Math.random() * 25);
-      await new Promise((r) => setTimeout(r, delay));
-      if (burst && Math.random() < 0.06) {
-        return res.status(429).json({ error: 'burst_rate_shedding' });
+    let catalogInFlight = 0;
+    app.get('/api/bench/catalog', async (_req, res) => {
+      catalogInFlight += 1;
+      try {
+        const activeUsers = catalogInFlight;
+        // Real concurrency-based queueing knee above 12 simultaneous requests & pool errors above 22
+        const queuePenalty = activeUsers > 12 ? Math.pow(activeUsers - 10, 1.9) * 5 : 0;
+        const baseDelay = 25 + Math.floor(Math.random() * 35) + queuePenalty;
+        await new Promise((r) => setTimeout(r, Math.min(2800, baseDelay)));
+
+        if (activeUsers > 22 && Math.random() < 0.25) {
+          return res.status(503).json({
+            error: 'upstream_pool_exhausted',
+            activeUsers,
+          });
+        }
+        res.json({
+          items: 24,
+          activeUsers,
+          queryMs: Math.round(baseDelay),
+        });
+      } finally {
+        catalogInFlight = Math.max(0, catalogInFlight - 1);
       }
-      res.json({ ok: true, mode: burst ? 'burst' : 'baseline', inFlight: flashInFlight });
-    } finally {
-      flashInFlight = Math.max(0, flashInFlight - 1);
-    }
-  });
+    });
 
-  app.get('/api/bench/session', async (_req, res) => {
-    const delay = 25 + Math.floor(Math.random() * 30);
-    await new Promise((r) => setTimeout(r, delay));
-    res.json({ valid: true, ttlSeconds: 3600 });
-  });
+    let flashInFlight = 0;
+    app.get('/api/bench/flash', async (_req, res) => {
+      flashInFlight += 1;
+      try {
+        const burst = flashInFlight > 10;
+        const delay = burst
+          ? 180 + Math.floor(Math.random() * 260)
+          : 20 + Math.floor(Math.random() * 25);
+        await new Promise((r) => setTimeout(r, delay));
+        if (burst && Math.random() < 0.06) {
+          return res.status(429).json({ error: 'burst_rate_shedding' });
+        }
+        res.json({ ok: true, mode: burst ? 'burst' : 'baseline', inFlight: flashInFlight });
+      } finally {
+        flashInFlight = Math.max(0, flashInFlight - 1);
+      }
+    });
+
+    app.get('/api/bench/session', async (_req, res) => {
+      const delay = 25 + Math.floor(Math.random() * 30);
+      await new Promise((r) => setTimeout(r, delay));
+      res.json({ valid: true, ttlSeconds: 3600 });
+    });
+
+  }
 
   // --- Scenarios API ---
   app.get('/api/scenarios', (_req, res) => {
@@ -109,6 +188,8 @@ async function bootstrap() {
     } catch {
       return res.status(400).json({ error: 'Target URL must be a valid http:// or https:// URL.' });
     }
+    const jmxIssue = jmxProblem(input.sourceJmxXml);
+    if (jmxIssue) return res.status(400).json({ error: jmxIssue });
     const now = new Date().toISOString();
     const scenario: ScenarioConfig = {
       ...input,
@@ -127,6 +208,8 @@ async function bootstrap() {
 
   app.post('/api/scenarios/preview-jmx', (req, res) => {
     const scenario = req.body as ScenarioConfig;
+    const previewIssue = jmxProblem(scenario.sourceJmxXml);
+    if (previewIssue) return res.status(400).json({ error: previewIssue });
     const jmx = scenario.sourceJmxXml?.trim()
       ? scenario.sourceJmxXml
       : generateJmxPlan(scenario);
@@ -150,6 +233,8 @@ async function bootstrap() {
         content: body.content,
         settings: getSettings(),
       });
+      const importIssue = result.scenarios.map((s) => jmxProblem(s.sourceJmxXml)).find(Boolean);
+      if (importIssue) return res.status(400).json({ error: importIssue });
       res.json(result);
     } catch (err) {
       res.status(400).json({
@@ -163,6 +248,8 @@ async function bootstrap() {
     if (!body || !Array.isArray(body.scenarios) || body.scenarios.length === 0) {
       return res.status(400).json({ error: 'At least one scenario is required.' });
     }
+    const batchIssue = body.scenarios.map((s) => jmxProblem(s.sourceJmxXml)).find(Boolean);
+    if (batchIssue) return res.status(400).json({ error: batchIssue });
     const now = new Date().toISOString();
     const saved: ScenarioConfig[] = [];
     for (const item of body.scenarios) {
@@ -238,8 +325,22 @@ async function bootstrap() {
     } catch {
       return res.status(400).json({ error: 'Every selected endpoint must have a valid target URL.' });
     }
-    const run = await startRun(scenario);
-    res.status(201).json(run);
+    const jmxIssue = jmxProblem(scenario.sourceJmxXml);
+    if (jmxIssue) return res.status(400).json({ error: jmxIssue });
+    const allowedHosts = getSettings().allowedTargetHosts;
+    // scenario.targetUrl is also checked: the Node fallback engine can use it directly.
+    for (const target of [scenario.targetUrl, ...endpointsToRun.map((ep) => ep.targetUrl)]) {
+      const check = await checkTargetUrl(target, allowedHosts);
+      if (!check.ok) return res.status(400).json({ error: check.reason });
+    }
+    const jmxTargetIssue = await jmxTargetProblem(scenario.sourceJmxXml, allowedHosts);
+    if (jmxTargetIssue) return res.status(400).json({ error: jmxTargetIssue });
+    try {
+      const run = await startRun(scenario);
+      res.status(201).json(run);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to start the run.' });
+    }
   });
 
   app.get('/api/runs/:id', (req, res) => {
@@ -398,7 +499,7 @@ async function bootstrap() {
       return res.status(404).json({ error: 'Run or report not found.' });
     }
     try {
-      const narrative = await generateAiNarrative(run, report);
+      const narrative = await generateAiNarrative(run, report, settings.aiModel);
       saveAiNarrative(run.id, narrative);
       res.json(narrative);
     } catch (err) {
@@ -430,7 +531,11 @@ async function bootstrap() {
   });
 
   app.put('/api/settings', (req, res) => {
-    const updated = updateSettings(req.body);
+    const check = sanitizeSettingsPatch(req.body);
+    if (!check.ok) {
+      return res.status(400).json({ error: check.errors.join(' ') });
+    }
+    const updated = updateSettings(check.value as Partial<WorkbenchSettings>);
     res.json(updated);
   });
 
@@ -449,8 +554,11 @@ async function bootstrap() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`PulseForge running on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`PulseForge running on http://${HOST}:${PORT}`);
+    if (ACCESS_TOKEN) {
+      console.log('Access token is required. Open the app once with ?token=<PULSEFORGE_TOKEN> to sign in.');
+    }
   });
 }
 

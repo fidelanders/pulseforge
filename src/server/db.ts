@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { baselineMismatchReason } from '../shared/baseline.ts';
 import type {
   AiNarrative,
   Finding,
@@ -123,6 +124,7 @@ const DEFAULT_SETTINGS: WorkbenchSettings = {
   jmeterHomePath: './tools/apache-jmeter-5.6.3',
   aiEnabled: true,
   aiModel: 'gemini-4-hydrogen',
+  allowedTargetHosts: process.env.NODE_ENV === 'production' ? [] : ['127.0.0.1', 'localhost'],
 };
 
 export function getRunsDirectory(): string {
@@ -389,37 +391,74 @@ export function getReport(runId: string): ReportModel | null {
   if (run && !run.isBaseline) {
     const baseRow = db
       .prepare(
-        'SELECT id, scenario_name FROM runs WHERE scenario_id = ? AND is_baseline = 1 AND id != ? LIMIT 1',
+        'SELECT id, scenario_name, engine_used, target_url, scenario_type, scenario_snapshot_json FROM runs WHERE scenario_id = ? AND is_baseline = 1 AND id != ? LIMIT 1',
       )
-      .get(run.scenarioId, run.id) as { id: string; scenario_name: string } | undefined;
+      .get(run.scenarioId, run.id) as
+      | {
+          id: string;
+          scenario_name: string;
+          engine_used: string | null;
+          target_url: string;
+          scenario_type: string;
+          scenario_snapshot_json: string;
+        }
+      | undefined;
     if (baseRow) {
       const baseReportRow = db
         .prepare('SELECT headline_json FROM reports WHERE run_id = ?')
         .get(baseRow.id) as { headline_json: string } | undefined;
       if (baseReportRow) {
-        const baseHeadline = JSON.parse(baseReportRow.headline_json);
-        const p95DeltaMs = Number((headline.p95Ms - baseHeadline.p95Ms).toFixed(1));
-        const p95DeltaPct =
-          baseHeadline.p95Ms > 0
-            ? Number((((headline.p95Ms - baseHeadline.p95Ms) / baseHeadline.p95Ms) * 100).toFixed(1))
-            : 0;
-        const errorRateDeltaPct = Number(
-          (headline.errorRatePct - baseHeadline.errorRatePct).toFixed(2),
+        const baselineName = `${baseRow.scenario_name} (${baseRow.id.slice(0, 8)})`;
+        const baseScenario = JSON.parse(baseRow.scenario_snapshot_json) as ScenarioConfig;
+        const blockedReason = baselineMismatchReason(
+          {
+            engineUsed: run.engineUsed,
+            targetUrl: run.targetUrl,
+            scenarioType: run.scenarioType,
+            users: run.scenarioSnapshot.users,
+          },
+          {
+            engineUsed: baseRow.engine_used,
+            targetUrl: baseRow.target_url,
+            scenarioType: baseRow.scenario_type,
+            users: baseScenario.users,
+          },
         );
-        const rpsDeltaPct =
-          baseHeadline.avgRps > 0
-            ? Number((((headline.avgRps - baseHeadline.avgRps) / baseHeadline.avgRps) * 100).toFixed(1))
-            : 0;
-        const regressed = p95DeltaPct > 15 || errorRateDeltaPct > 0.5 || rpsDeltaPct < -15;
-        baselineComparison = {
-          baselineRunId: baseRow.id,
-          baselineName: `${baseRow.scenario_name} (${baseRow.id.slice(0, 8)})`,
-          p95DeltaMs,
-          p95DeltaPct,
-          errorRateDeltaPct,
-          rpsDeltaPct,
-          regressed,
-        };
+        if (blockedReason) {
+          baselineComparison = {
+            baselineRunId: baseRow.id,
+            baselineName,
+            p95DeltaMs: 0,
+            p95DeltaPct: 0,
+            errorRateDeltaPct: 0,
+            rpsDeltaPct: 0,
+            regressed: false,
+            blockedReason,
+          };
+        } else {
+          const baseHeadline = JSON.parse(baseReportRow.headline_json);
+          const p95DeltaMs = Number((headline.p95Ms - baseHeadline.p95Ms).toFixed(1));
+          const p95DeltaPct =
+            baseHeadline.p95Ms > 0
+              ? Number((((headline.p95Ms - baseHeadline.p95Ms) / baseHeadline.p95Ms) * 100).toFixed(1))
+              : 0;
+          const errorRateDeltaPct = Number((headline.errorRatePct - baseHeadline.errorRatePct).toFixed(2));
+          const rpsDeltaPct =
+            baseHeadline.avgRps > 0
+              ? Number((((headline.avgRps - baseHeadline.avgRps) / baseHeadline.avgRps) * 100).toFixed(1))
+              : 0;
+          const regressed = p95DeltaPct > 15 || errorRateDeltaPct > 0.5 || rpsDeltaPct < -15;
+          baselineComparison = {
+            baselineRunId: baseRow.id,
+            baselineName,
+            p95DeltaMs,
+            p95DeltaPct,
+            errorRateDeltaPct,
+            rpsDeltaPct,
+            regressed,
+            blockedReason: null,
+          };
+        }
       }
     }
   }
